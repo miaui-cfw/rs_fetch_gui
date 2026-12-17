@@ -44,11 +44,11 @@ pub(crate) enum Method {
     /// a PC Engine CD disc (.cue / .chd) in the PCE folder: minarch's ra_consoleIdForTag() makes it
     /// RC_CONSOLE_PC_ENGINE_CD, never the cartridge hash
     PceCd,
+    /// a Nintendo DS rom: header, arm9 and arm7 code and the icon block (rcheevos' rc_hash_nintendo_ds)
+    Nds,
 }
 
-/// Everything the mapping dropdown offers. A7800 is in here even though no
-/// tag in the table reaches it, which is exactly the point of being able to
-/// map a folder by hand.
+/// Everything the mapping dropdown offers, so a folder can be mapped by hand.
 pub(crate) const ALL_METHODS: &[Method] = &[
     Method::A7800,
     Method::Arcade,
@@ -60,6 +60,7 @@ pub(crate) const ALL_METHODS: &[Method] = &[
     Method::N64,
     Method::Psx,
     Method::SegaCd,
+    Method::Nds,
 ];
 
 impl Method {
@@ -77,6 +78,7 @@ impl Method {
             Method::Psx => "psx",
             Method::SegaCd => "segacd",
             Method::PceCd => "pcecd",
+            Method::Nds => "nds",
         }
     }
 
@@ -94,6 +96,7 @@ impl Method {
             Method::SegaCd => "segacd - hash some sectors",
             Method::Arcade => "arcade - special mame md5 method",
             Method::PceCd => "pcecd - header sector title + boot program",
+            Method::Nds => "nds - header, arm9/arm7 code and icon",
         }
     }
 }
@@ -124,11 +127,13 @@ pub(crate) const CONSOLES: &[(&str, u32, Method)] = &[
     ("SFC", 3, Method::Snes),   // SNES (512-byte copier header)
     ("SUPA", 3, Method::Snes),  // SNES MSU-1
     ("HANDY", 13, Method::Lynx), // Atari Lynx (64-byte LNX header)
+    ("A7800", 51, Method::A7800), // Atari 7800 (128-byte A78 header)
     ("PCE", 8, Method::Pce),    // PC Engine (512-byte header)
     // --- special --------------------------------------------------------
     ("N64", 2, Method::N64),    // byteswapped to z64 before hashing
     ("PS", 12, Method::Psx),    // boot executable name + contents
     ("MDCD", 9, Method::SegaCd), // first 512 bytes of sector 0
+    ("NDS", 18, Method::Nds),   // header + arm9/arm7 code + icon block
     ("MAME", 27, Method::Arcade), // hash is the romset filename
     // the arcade folders: one RA system, several cores (minarch's
     // common/utils.c RA_ARCADE_TAGS lists the same tags)
@@ -151,7 +156,6 @@ pub(crate) const UNSUPPORTED: &[(&str, &str)] = &[
     ("DOOM", "Doom engine"),
     ("DOSBOX", "MS-DOS (needs the whole game folder hashed)"),
     ("NEOCD", "Neo Geo CD"),
-    ("NDS", "Nintendo DS"),
     ("PSP", "PSP"),
     ("X68", "Sharp X68000"),
     ("FAKE8", "Pico-8"),
@@ -195,10 +199,12 @@ pub(crate) const CORE_EXTS: &[(&str, &str)] = &[
     ("SFC", "smc|fig|sfc|gd3|gd7|dx2|bsx|swc"),
     ("SUPA", "smc|fig|sfc|gd3|gd7|dx2|bsx|swc"),
     ("HANDY", "lnx|o"),
+    ("A7800", "a78|bin|cdf"),
     ("PCE", "pce|cue|ccd|chd|toc|m3u"),
     ("N64", "n64|v64|z64|bin|u1|ndd"),
     ("PS", "bin|cue|img|mdf|pbp|toc|cbn|m3u|ccd|chd|iso|exe"),
     ("MDCD", "mdx|md|smd|gen|bin|cue|iso|sms|bms|gg|sg|68k|sgd|chd|m3u"),
+    ("NDS", "nds"),
 ];
 
 pub(crate) fn core_exts(tag: &str) -> Vec<&'static str> {
@@ -335,6 +341,43 @@ pub(crate) fn hash_snes(path: &Path) -> Result<Option<String>> {
     hash_whole(path)
 }
 
+/// A Nintendo DS rom, as rcheevos' rc_hash_nintendo_ds: md5 of the first 0x160 bytes of the header, the arm9 and
+/// arm7 code blocks and the 0xA00 byte icon/title block (zero-padded when the file ends first). A 512-byte
+/// SuperCard header in front is skipped. None when the code sizes say it isn't a DS rom.
+pub(crate) fn hash_nds(path: &Path) -> Result<Option<String>> {
+    let mut f = File::open(path)?;
+    let read_at = |f: &mut File, at: u64, n: usize| -> Result<Vec<u8>> {
+        f.seek(SeekFrom::Start(at))?;
+        let mut buf = Vec::with_capacity(n);
+        f.by_ref().take(n as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    };
+    let mut header = read_at(&mut f, 0, 512)?;
+    if header.len() != 512 {
+        return Ok(None);
+    }
+    let mut offset = 0u64;
+    if header[0..4] == [0x2E, 0x00, 0x00, 0xEA] && header[0xB0..0xB4] == [0x44, 0x46, 0x96, 0x00] {
+        offset = 512; // SuperCard header
+        header = read_at(&mut f, offset, 512)?;
+        header.resize(512, 0);
+    }
+    let u32_at = |i: usize| u32::from_le_bytes([header[i], header[i + 1], header[i + 2], header[i + 3]]) as u64;
+    let (arm9_addr, arm9_size, arm7_addr, arm7_size, icon_addr) =
+        (u32_at(0x20), u32_at(0x2C), u32_at(0x30), u32_at(0x3C), u32_at(0x68));
+    if arm9_size + arm7_size > 16 * 1024 * 1024 {
+        return Ok(None); // rcheevos' sanity check: not a DS rom
+    }
+    let mut h = Md5::new();
+    h.update(&header[..0x160]);
+    h.update(read_at(&mut f, arm9_addr + offset, arm9_size as usize)?);
+    h.update(read_at(&mut f, arm7_addr + offset, arm7_size as usize)?);
+    let mut icon = read_at(&mut f, icon_addr + offset, 0xA00)?;
+    icon.resize(0xA00, 0);
+    h.update(&icon);
+    Ok(Some(hex(&h.finalize())))
+}
+
 pub(crate) fn hash_lynx(path: &Path) -> Result<Option<String>> {
     let size = file_size(path)?;
     if size > 64 && head_of(path, 5)? == b"LYNX\x00" {
@@ -352,9 +395,7 @@ pub(crate) fn hash_pce(path: &Path) -> Result<Option<String>> {
     hash_whole(path)
 }
 
-/// Atari 7800. No tag in the console table maps here, exactly as in the Python
-/// script - it is kept so that adding one row is all it would take.
-#[allow(dead_code)]
+/// Atari 7800 (the A7800 pak, ProSystem core): skips the 128-byte A78 header.
 pub(crate) fn hash_7800(path: &Path) -> Result<Option<String>> {
     let size = file_size(path)?;
     let head = head_of(path, 10)?;
@@ -1783,6 +1824,7 @@ pub(crate) fn hash_file(method: Method, path: &Path) -> Result<Option<String>> {
         Method::SegaCd => hash_segacd(path),
         Method::Arcade => hash_arcade(path),
         Method::PceCd => hash_pce_cd(path),
+        Method::Nds => hash_nds(path),
     }
 }
 
@@ -1810,6 +1852,26 @@ mod tests {
             let got = hash_arcade(&Path::new("/card/Roms").join(path)).unwrap().unwrap();
             assert_eq!(got, want, "{path}");
         }
+    }
+
+    /// The A7800 folder is RA console 51, and a .a78 header (128 bytes, "ATARI7800" at offset 1) is skipped, so
+    /// a headered dump hashes like the bare one.
+    #[test]
+    fn a7800_maps_to_console_51_and_skips_the_header() {
+        assert_eq!(console_for("A7800"), Some((51, Method::A7800)));
+        let dir = std::env::temp_dir().join(format!("ra_fetch_a7800_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rom: Vec<u8> = (0..32_768u32).map(|i| (i * 13 % 251) as u8).collect();
+        let mut header = vec![0u8; 128];
+        header[0] = 1;
+        header[1..10].copy_from_slice(b"ATARI7800");
+        let (bare, headered) = (dir.join("game.bin"), dir.join("game.a78"));
+        std::fs::write(&bare, &rom).unwrap();
+        std::fs::write(&headered, [header.as_slice(), rom.as_slice()].concat()).unwrap();
+        let want = Some(md5_of(&[&rom]));
+        assert_eq!(hash_file(Method::A7800, &bare).unwrap(), want);
+        assert_eq!(hash_file(Method::A7800, &headered).unwrap(), want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A zip as zip tools write one: local headers, then the central directory.
